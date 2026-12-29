@@ -1,9 +1,8 @@
 import json
 from pathlib import Path
 
-from click.testing import CliRunner
-
 from amt2abc.cli import main
+from click.testing import CliRunner
 
 
 def test_version():
