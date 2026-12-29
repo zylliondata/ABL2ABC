@@ -1,5 +1,9 @@
-from amt2abc.cli import main
+import json
+from pathlib import Path
+
 from click.testing import CliRunner
+
+from amt2abc.cli import main
 
 
 def test_version():
@@ -184,3 +188,94 @@ def test_compile_abl_reports_validation():
     )
     assert result.exit_code == 0
     assert "validation: OK" in result.output
+
+
+def test_validate_requires_input():
+    runner = CliRunner()
+    result = runner.invoke(main, ["validate"])
+    assert result.exit_code != 0
+    assert "Provide PATH(s)" in result.output
+
+
+def test_validate_all_bundled():
+    runner = CliRunner()
+    result = runner.invoke(main, ["validate", "--all"])
+    assert result.exit_code == 0
+    assert "ABL: ABL_DC_POROSITY_REDUCTION" in result.output
+    assert "Summary: 1/1 ABL(s) valid" in result.output
+
+
+def test_validate_all_json():
+    runner = CliRunner()
+    result = runner.invoke(main, ["validate", "--all", "--format", "json"])
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["total"] == 1
+    assert payload["valid"] == 1
+    assert payload["invalid"] == 0
+    first = payload["results"][0]
+    assert first["abl_id"] == "ABL_DC_POROSITY_REDUCTION"
+    assert first["path"].endswith("reduce-porosity-loop.yaml")
+
+
+def test_validate_directory_reports_summary(tmp_path):
+    good = Path("data/abl/reduce-porosity-loop.yaml").read_text(
+        encoding="utf-8"
+    )
+    bad = Path("tests/fixtures/abl/invalid-loop.yaml").read_text(
+        encoding="utf-8"
+    )
+    (tmp_path / "good-loop.yaml").write_text(good, encoding="utf-8")
+    (tmp_path / "bad-loop.yaml").write_text(bad, encoding="utf-8")
+    runner = CliRunner()
+    result = runner.invoke(main, ["validate", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "ABL: ABL_DC_POROSITY_REDUCTION" in result.output
+    assert "ABL: ABL_QC_INVALID" in result.output
+    assert "ABL_NO_STEPS" in result.output
+    assert "Summary: 1/2 ABL(s) valid" in result.output
+
+
+def test_validate_directory_json_marks_invalid(tmp_path):
+    bad = Path("tests/fixtures/abl/invalid-loop.yaml").read_text(
+        encoding="utf-8"
+    )
+    (tmp_path / "bad-loop.yaml").write_text(bad, encoding="utf-8")
+    runner = CliRunner()
+    result = runner.invoke(
+        main, ["validate", str(tmp_path), "--format", "json"]
+    )
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    assert payload["total"] == 1
+    assert payload["valid"] == 0
+    assert payload["invalid"] == 1
+    assert payload["errors"] >= 1
+    assert payload["results"][0]["valid"] is False
+
+
+def test_validate_directory_parse_error(tmp_path):
+    (tmp_path / "broken.yaml").write_text(
+        "id: [unclosed", encoding="utf-8"
+    )
+    runner = CliRunner()
+    result = runner.invoke(main, ["validate", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "ABL_PARSE_ERROR" in result.output
+    assert "Summary: 0/1 ABL(s) valid" in result.output
+
+
+def test_validate_multiple_files(tmp_path):
+    good = Path("data/abl/reduce-porosity-loop.yaml").read_text(
+        encoding="utf-8"
+    )
+    first = tmp_path / "first.yaml"
+    second = tmp_path / "second.yml"
+    first.write_text(good, encoding="utf-8")
+    second.write_text(good.replace("ABL_DC_POROSITY_REDUCTION", "ABL_COPY"),
+                      encoding="utf-8")
+    runner = CliRunner()
+    result = runner.invoke(main, ["validate", str(first), str(second)])
+    assert result.exit_code == 0
+    assert "Summary: 2/2 ABL(s) valid" in result.output
+    assert "ABL_COPY" in result.output

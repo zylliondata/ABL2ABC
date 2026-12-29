@@ -1,0 +1,7 @@
+# Intentionally incomplete ABL used by validation tests and CI data gates.
+id: ABL_QC_INVALID
+name: Incomplete Quality Loop
+domain: die_casting
+goal:
+  text: improve casting quality
+steps: []

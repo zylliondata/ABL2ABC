@@ -1,9 +1,45 @@
 import json
-from typing import Any, Dict, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import click
 
 from amt2abc import __version__
+
+DEFAULT_ABL_DIR = "data/abl"
+ABL_SUFFIXES = (".yaml", ".yml")
+
+
+def _resolve_abl_files(
+    paths: Tuple[str, ...], validate_all: bool
+) -> List[Path]:
+    """Expand CLI arguments (files or directories) into ABL files."""
+    targets: List[Path] = [Path(p) for p in paths]
+    if validate_all:
+        targets.insert(0, Path(DEFAULT_ABL_DIR))
+
+    files: List[Path] = []
+    for target in targets:
+        if target.is_dir():
+            files.extend(
+                sorted(
+                    entry
+                    for entry in target.iterdir()
+                    if entry.is_file() and entry.suffix in ABL_SUFFIXES
+                )
+            )
+        else:
+            files.append(target)
+
+    unique: List[Path] = []
+    seen: Set[str] = set()
+    for file in files:
+        key = str(file)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(file)
+    return unique
 
 
 @click.group()
@@ -177,40 +213,141 @@ def abl(abl_path: str, output_format: str) -> None:
 
 
 @main.command()
-@click.argument("abl_path")
+@click.argument("abl_paths", nargs=-1, metavar="[PATH]...")
+@click.option(
+    "--all",
+    "validate_all",
+    is_flag=True,
+    help=f"Validate every ABL YAML file under {DEFAULT_ABL_DIR}",
+)
 @click.option("--format", "-f", "output_format", default="text")
-def validate(abl_path: str, output_format: str) -> None:
-    """Validate an ABL definition for completeness."""
+def validate(
+    abl_paths: Tuple[str, ...],
+    validate_all: bool,
+    output_format: str,
+) -> None:
+    """Validate ABL definitions for completeness.
+
+    Accepts one or more files, a directory, or --all (data/abl). Exits
+    with code 1 when any ABL has validation errors.
+    """
     from amt2abc.compiler.validator import ABLValidator
     from amt2abc.parser.abl_parser import ABLParseError, ABLParser
 
-    try:
-        loop = ABLParser().load(abl_path)
-    except ABLParseError as exc:
-        raise click.ClickException(str(exc)) from exc
+    if not validate_all and not abl_paths:
+        raise click.UsageError("Provide PATH(s), a directory, or --all")
 
-    report = ABLValidator().validate(loop)
+    files = _resolve_abl_files(abl_paths, validate_all)
+    if not files:
+        raise click.ClickException(
+            f"No ABL YAML files found under {DEFAULT_ABL_DIR}"
+        )
+
+    parser = ABLParser()
+    validator = ABLValidator()
+    single = (
+        not validate_all
+        and len(abl_paths) == 1
+        and not Path(abl_paths[0]).is_dir()
+        and len(files) == 1
+    )
+
+    if single:
+        try:
+            loop = parser.load(str(files[0]))
+        except ABLParseError as exc:
+            raise click.ClickException(str(exc)) from exc
+        report = validator.validate(loop)
+
+        if output_format == "json":
+            click.echo(
+                json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
+            )
+        else:
+            click.echo(f"ABL: {loop.id}")
+            click.echo(f"Status: {'OK' if report.is_valid else 'INVALID'}")
+            for finding in report.findings:
+                click.echo(
+                    f"  [{finding.level.upper()}] {finding.code}: "
+                    f"{finding.message}"
+                )
+            click.echo(
+                f"Errors: {len(report.errors)}, "
+                f"Warnings: {len(report.warnings)}"
+            )
+        if not report.is_valid:
+            raise click.exceptions.Exit(1)
+        return
+
+    entries: List[Dict[str, Any]] = []
+    total_errors = 0
+    total_warnings = 0
+    for file in files:
+        try:
+            loop = parser.load(str(file))
+        except ABLParseError as exc:
+            entries.append(
+                {
+                    "path": str(file),
+                    "abl_id": None,
+                    "valid": False,
+                    "errors": 1,
+                    "warnings": 0,
+                    "findings": [],
+                    "parse_error": str(exc),
+                }
+            )
+            total_errors += 1
+            continue
+        report = validator.validate(loop)
+        entry = report.to_dict()
+        entry["path"] = str(file)
+        entries.append(entry)
+        total_errors += len(report.errors)
+        total_warnings += len(report.warnings)
+
+    valid_count = sum(1 for entry in entries if entry["valid"])
+    invalid_count = len(entries) - valid_count
 
     if output_format == "json":
         click.echo(
-            json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
+            json.dumps(
+                {
+                    "total": len(entries),
+                    "valid": valid_count,
+                    "invalid": invalid_count,
+                    "errors": total_errors,
+                    "warnings": total_warnings,
+                    "results": entries,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
         )
     else:
-        click.echo(f"ABL: {loop.id}")
+        for entry in entries:
+            if entry["abl_id"] is None:
+                click.echo(f"ABL: {entry['path']} (unparsable)")
+            else:
+                click.echo(f"ABL: {entry['abl_id']} ({entry['path']})")
+            if entry.get("parse_error"):
+                click.echo(
+                    f"  [ERROR] ABL_PARSE_ERROR: {entry['parse_error']}"
+                )
+                continue
+            status = "OK" if entry["valid"] else "INVALID"
+            click.echo(f"Status: {status}")
+            for item in entry["findings"]:
+                click.echo(
+                    f"  [{item['level'].upper()}] {item['code']}: "
+                    f"{item['message']}"
+                )
         click.echo(
-            f"Status: {'OK' if report.is_valid else 'INVALID'}"
-        )
-        for finding in report.findings:
-            click.echo(
-                f"  [{finding.level.upper()}] {finding.code}: "
-                f"{finding.message}"
-            )
-        click.echo(
-            f"Errors: {len(report.errors)}, "
-            f"Warnings: {len(report.warnings)}"
+            f"Summary: {valid_count}/{len(entries)} ABL(s) valid "
+            f"(errors: {total_errors}, warnings: {total_warnings})"
         )
 
-    if not report.is_valid:
+    if invalid_count:
         raise click.exceptions.Exit(1)
 
 
