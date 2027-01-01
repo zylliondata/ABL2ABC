@@ -2,6 +2,7 @@ from amt2abc.compiler.graph import AMTGraph
 from amt2abc.compiler.matcher import GoalMatcher, GraphMatcher
 from amt2abc.compiler.pipeline import CompilerPipeline
 from amt2abc.models.abc import ABC
+from amt2abc.models.abl import ABLStep
 from amt2abc.models.amt import AMT, Triplet
 from amt2abc.models.gs import GoalStatement
 from amt2abc.parser.abl_parser import ABLParser
@@ -293,3 +294,60 @@ def test_graph_matcher_subgraph_with_no_target():
     )
     assert sub["target"] is None
     assert sub["amts"] == []
+
+
+def test_pipeline_compile_abl_step_plan():
+    loop = ABLParser().load("data/abl/reduce-porosity-loop.yaml")
+    pipeline = CompilerPipeline()
+    result = pipeline.compile_abl(loop)
+    plan = result["step_plan"]
+    assert len(plan) == len(loop.steps)
+    assert [entry["secp_stage"] for entry in plan] == ["E", "S", "P", "C"]
+    for entry in plan:
+        assert entry["status"] == "covered"
+        assert entry["matched_amts"]
+        assert entry["matched_abcs"]
+        assert entry["keywords"]
+        for amt in entry["matched_amts"]:
+            assert isinstance(amt["stage_match"], bool)
+            assert amt["keyword_hits"]
+
+
+def test_pipeline_step_plan_keyword_scoring():
+    loop = ABLParser().load("data/abl/reduce-porosity-loop.yaml")
+    pipeline = CompilerPipeline()
+    result = pipeline.compile_abl(loop)
+    apply_entry = next(
+        e for e in result["step_plan"] if e["step"] == "Apply capability change"
+    )
+    ids = [m["id"] for m in apply_entry["matched_amts"]]
+    assert "AMT_DC_VACUUM_001" in ids
+    assert "AMT_DC_FLUID_001" in ids
+    assert any(m["stage_match"] for m in apply_entry["matched_amts"])
+    top_hits = apply_entry["matched_amts"][0]["keyword_hits"]
+    for m in apply_entry["matched_amts"][1:]:
+        assert len(m["keyword_hits"]) <= len(top_hits)
+
+
+def test_pipeline_step_plan_reports_gap_for_unrelated_step():
+    loop = ABLParser().load("data/abl/reduce-porosity-loop.yaml")
+    loop.steps.append(
+        ABLStep(
+            name="Water the office plants",
+            actor="facilities",
+            description="Refill watering cans and hydrate decorative greenery",
+        )
+    )
+    pipeline = CompilerPipeline()
+    result = pipeline.compile_abl(loop)
+    entry = result["step_plan"][-1]
+    assert entry["status"] == "gap"
+    assert entry["matched_amts"] == []
+    assert entry["matched_abcs"] == []
+
+
+def test_compile_output_unchanged_without_step_plan():
+    loop = ABLParser().load("data/abl/reduce-porosity-loop.yaml")
+    pipeline = CompilerPipeline()
+    result = pipeline.compile(loop.goal.text)
+    assert "step_plan" not in result

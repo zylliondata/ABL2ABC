@@ -1,14 +1,48 @@
-from typing import Any, Dict, List, Tuple
+import re
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from amt2abc.compiler.graph import AMTGraph
 from amt2abc.compiler.matcher import GraphMatcher
 from amt2abc.compiler.validator import ABLValidator
 from amt2abc.models.abc import ABC
-from amt2abc.models.abl import ABL
+from amt2abc.models.abl import ABL, ABLStep
 from amt2abc.models.amt import AMT
 from amt2abc.parser.abc_parser import ABCParser
 from amt2abc.parser.amt_parser import AMTParser
 from amt2abc.parser.gs_parser import GSParser
+
+_STEP_STOPWORDS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "to",
+        "via",
+        "for",
+        "of",
+        "in",
+        "on",
+        "per",
+        "with",
+        "by",
+        "from",
+        "against",
+        "through",
+        "at",
+        "into",
+        "over",
+        "under",
+        "then",
+        "its",
+        "abc",
+        "abcs",
+        "amt",
+        "amts",
+        "graph",
+    }
+)
 
 
 class CompilerPipeline:
@@ -81,9 +115,91 @@ class CompilerPipeline:
             "recommended_abcs": recommended,
         }
 
+    @staticmethod
+    def _tokenize(text: str) -> Set[str]:
+        return {t for t in re.split(r"[^a-z0-9]+", text.lower()) if t}
+
+    def _step_keywords(self, step: ABLStep) -> List[str]:
+        text = f"{step.name} {step.description}"
+        tokens = self._tokenize(text)
+        return sorted(
+            t for t in tokens if len(t) >= 3 and t not in _STEP_STOPWORDS and not t.isdigit()
+        )
+
+    def _amt_keywords(self, amt: AMT) -> Set[str]:
+        tokens: Set[str] = set()
+        for tag in amt.tags:
+            tokens |= self._tokenize(tag)
+        for triplet in amt.triplets:
+            tokens |= self._tokenize(triplet.cause)
+            tokens |= self._tokenize(triplet.effect)
+        tokens |= self._tokenize(amt.name)
+        tokens |= self._tokenize(amt.name_en)
+        return tokens
+
+    @staticmethod
+    def _stage_match(amt: AMT, stage: Optional[str]) -> bool:
+        if not stage or amt.secp is None:
+            return False
+        if stage == "S":
+            return bool(amt.secp.S.subject or amt.secp.S.attributes)
+        if stage == "E":
+            return bool(amt.secp.E)
+        if stage == "C":
+            return bool(amt.secp.C)
+        if stage == "P":
+            return bool(amt.secp.P)
+        return False
+
+    def _match_step(self, step: ABLStep) -> Dict[str, Any]:
+        keywords = self._step_keywords(step)
+        scored: List[Tuple[int, AMT, List[str]]] = []
+        for amt in self.amts:
+            tokens = self._amt_keywords(amt)
+            hits = [k for k in keywords if k in tokens]
+            if hits:
+                scored.append((len(hits), amt, hits))
+        scored.sort(key=lambda item: (-item[0], item[1].id))
+        matched_amts: List[Dict[str, Any]] = []
+        matched_abc_ids: Dict[str, Dict[str, Any]] = {}
+        for _, amt, hits in scored:
+            matched_amts.append(
+                {
+                    "id": amt.id,
+                    "name": amt.name,
+                    "keyword_hits": hits,
+                    "stage_match": self._stage_match(amt, step.secp_stage),
+                }
+            )
+            for abc in self._abc_index.get(amt.id, []):
+                entry = matched_abc_ids.setdefault(
+                    abc.id,
+                    {
+                        "id": abc.id,
+                        "name": abc.name,
+                        "category": abc.category,
+                        "via_amts": [],
+                    },
+                )
+                entry["via_amts"].append(amt.id)
+        matched_abcs = sorted(matched_abc_ids.values(), key=lambda x: x["id"])
+        return {
+            "step": step.name,
+            "actor": step.actor,
+            "secp_stage": step.secp_stage,
+            "keywords": keywords,
+            "matched_amts": matched_amts,
+            "matched_abcs": matched_abcs,
+            "status": "covered" if matched_abcs else "gap",
+        }
+
+    def _build_step_plan(self, abl: ABL) -> List[Dict[str, Any]]:
+        return [self._match_step(step) for step in abl.steps]
+
     def compile_abl(self, abl: ABL) -> Dict[str, Any]:
         """Compile an Atomic Business Loop through its embedded goal."""
         result = self.compile(abl.goal.text)
+        result["step_plan"] = self._build_step_plan(abl)
         validation = ABLValidator().validate(abl)
         result["abl"] = {
             "id": abl.id,
